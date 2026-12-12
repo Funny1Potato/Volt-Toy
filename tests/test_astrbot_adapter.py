@@ -8,14 +8,15 @@ import io
 import logging
 import sys
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from PIL import Image as PILImage
 
-from volt_toy_core import service
+from volt_toy_core import report_card, service
 from volt_toy_core.model import Roll
 
 
@@ -59,6 +60,7 @@ def adapter(monkeypatch, tmp_path):
     module(
         "astrbot.api.event",
         AstrMessageEvent=object,
+        MessageChain=SimpleNamespace,
         filter=SimpleNamespace(command=lambda *a, **kw: lambda function: function),
     )
     module("astrbot.api.message_components", At=At, Plain=Plain, Image=Image, Reply=Reply)
@@ -77,6 +79,7 @@ def adapter(monkeypatch, tmp_path):
     render = Mock(return_value=b"effect-image")
     monkeypatch.setattr(loaded, "_download_avatar", download)
     monkeypatch.setattr(loaded, "_render_effect", render)
+    monkeypatch.setattr(service, "random", lambda: 0.5)
     monkeypatch.setattr(service, "settle", lambda **kw: Roll(900, 1.11, 1.0, "雷击", False, 0))
     return loaded, avatar, download, render
 
@@ -84,6 +87,7 @@ def adapter(monkeypatch, tmp_path):
 def event(platform="aiocqhttp"):
     return SimpleNamespace(
         get_platform_name=lambda: platform,
+        get_group_id=lambda: "617770183",
         get_sender_id=lambda: "10001",
         get_sender_name=lambda: "测试员",
         get_self_id=lambda: "30000",
@@ -196,3 +200,102 @@ def test_cache_disable_and_no_effect_caching(adapter):
         assert render.call_count == 4  # 每次按当次结算重新渲染，只有原图缓存
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_backfire_uses_actor_image_and_profile(adapter):
+    loaded, _, download, _ = adapter
+    plugin = loaded.VoltToy(None, {"volt_backfire_prob": 1})
+    kind, chain = (await zap(plugin))[0]
+    assert kind == "chain" and "反噬" in chain[0].text and "测试员" in chain[2].text
+    download.assert_called_once_with(loaded.AVATAR_URL.format(uid="10001"))
+    ev = event()
+    ev.get_messages = lambda: []
+    profile = await anext(plugin.zapinfo(ev))
+    assert "今日反噬 1 次" in profile[1]
+    assert list(plugin._store.records(ev.unified_msg_origin)) == ["10001"]
+    reply = Reply()
+    reply.sender_id = "10001"
+    ev.get_messages = lambda: [reply]
+    assert (await plugin._resolve_target(ev))[2]
+    await zap(plugin, ev)
+    assert plugin._store.record(ev.unified_msg_origin, "10001")["backfires"] == 1
+
+
+@pytest.mark.asyncio
+async def test_daily_group_permissions_and_formats(adapter, monkeypatch):
+    loaded, avatar, download, _ = adapter
+    plugin = loaded.VoltToy(None, {"volt_daily_report_time": "09:45", "volt_report_retention": 7})
+    ev = event()
+    assert "无权限" in (await anext(plugin.zapdaily(ev, "开启")))[1]
+    assert "09:45" in (await anext(plugin.zapdaily(ev, "状态")))[1]
+    assert plugin.settings.report_retention == 7
+    ev.is_admin = lambda: True
+    assert "已开启" in (await anext(plugin.zapdaily(ev, "开启")))[1]
+    await zap(plugin, ev)
+    png = Mock(return_value=b"daily-image")
+    monkeypatch.setattr(report_card, "render_png", png)
+    assert await anext(plugin.zaptoday(ev)) == ("chain", [Image(b"daily-image")])
+    assert png.call_args.args[1] == {"10001": avatar, "30004": avatar}
+    assert download.call_count == 2  # 受电者已在缓存中
+    png.side_effect = RuntimeError("missing font")
+    assert "今日实时" in (await anext(plugin.zaptoday(ev)))[1]
+    assert "已关闭" in (await anext(plugin.zapdaily(ev, "关闭")))[1]
+    ev.get_group_id = lambda: ""
+    assert "仅供群聊" in (await anext(plugin.zapdaily(ev)))[1]
+    assert "仅供群聊" in (await anext(plugin.zaptoday(ev)))[1]
+    ev.unified_msg_origin = "qq:FriendMessage:10001"
+    ev.get_messages = lambda: []
+    await zap(plugin, ev)
+    assert not plugin._store.daily_data(ev.unified_msg_origin)
+    official = event("qq_official")
+    official.is_admin = lambda: True
+    assert "不支持" in (await anext(plugin.zapdaily(official, "开启")))[1]
+
+
+@pytest.mark.asyncio
+async def test_daily_startup_routing_and_stop(adapter, monkeypatch):
+    loaded, _, download, _ = adapter
+    send = AsyncMock(side_effect=[RuntimeError("image rejected"), True])
+    context = SimpleNamespace(send_message=send)
+    config = {"volt_daily_report": True, "volt_show_avatar": False}
+    first = loaded.VoltToy(context, config)
+    ev = event()
+    await zap(first, ev)
+    plugin = loaded.VoltToy(context, config)
+    await plugin.initialize()
+    task = plugin._report_task
+    await plugin.initialize()
+    assert task is not None and plugin._report_task is task
+    # 验证初始化即创建单一后台任务；用显式时间推进测试，避免真实等待。
+    await plugin.terminate()
+    assert task.cancelled() and plugin._report_task is None
+    await plugin._ensure()
+    monkeypatch.setattr(report_card, "render_png", lambda *args: b"image")
+    now = datetime.combine(date.today() + timedelta(days=1), datetime.min.time()).timestamp()
+    for _ in range(2):
+        await plugin.service.daily.tick(plugin._deliver_report, pytest.fail, now=now + 43200)
+    assert send.await_count == 2
+    image, fallback = send.await_args_list
+    assert image.args[0] == fallback.args[0] == ev.unified_msg_origin
+    assert image.args[1].chain == [Image(b"image")]
+    assert "昨日" in fallback.args[1].chain[0].text
+    download.assert_not_called()
+    assert not await plugin._deliver_report("other", {"origin": ev.unified_msg_origin}, None)
+    assert send.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("volt_backfire_prob", -1),
+        ("volt_backfire_prob", 2),
+        ("volt_daily_report_time", "25:00"),
+        ("volt_report_retention", 0),
+        ("volt_daily_report", "false"),
+    ],
+)
+def test_bad_daily_settings(adapter, key, value):
+    loaded, *_ = adapter
+    with pytest.raises(ValueError, match=key):
+        loaded.VoltToy(None, {key: value})

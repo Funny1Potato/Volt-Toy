@@ -1,4 +1,4 @@
-"""框架无关的 JSON 存储：原子写、按群加锁、损坏可恢复。
+"""框架无关的 JSON 存储：原子写、文件级串行提交、损坏可恢复。
 
 调用方只负责给出文件路径（nonebot 用 localstore，astrbot 用 data 目录）
 和「今天」的日期字符串。
@@ -10,8 +10,11 @@ import asyncio
 import json
 import os
 import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .model import Roll
 from .records import Record, Result, apply_zap, new_record
@@ -22,7 +25,7 @@ def today_str(now: float | None = None) -> str:
 
 
 class JsonStore:
-    """群用电账本。数据形状：{"v": 1, "groups": {gid: {uid: record}}}。"""
+    """群用电账本。兼容旧版 groups[gid][uid]，每日聚合与订阅在可选的 daily[gid]。"""
 
     VERSION = 1
 
@@ -30,7 +33,8 @@ class JsonStore:
         self.path = Path(path)
         self._logger = logger or (lambda _msg: None)
         self._data: dict[str, Any] = {"v": self.VERSION, "groups": {}}
-        self._locks: dict[str, asyncio.Lock] = {}
+        # 不同群共用一个文件和临时路径，锁必须覆盖整个读改写事务。
+        self._writer = asyncio.Lock()
         self._loaded = False
 
     # ---------- 生命周期 ----------
@@ -81,12 +85,38 @@ class JsonStore:
             self._logger(f"保留损坏账本失败: {error}")
         return None
 
-    def _lock(self, gid: str) -> asyncio.Lock:
-        lock = self._locks.get(gid)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._locks[gid] = lock
-        return lock
+    def daily_groups(self) -> tuple[str, ...]:
+        return tuple(self._data.get("daily", {}))
+
+    def daily_data(self, gid: str) -> dict[str, Any]:
+        """只读视图。写入必须走 edit，让总账和当日统计同时生效。"""
+        return self._data.get("daily", {}).get(gid, {})
+
+    @asynccontextmanager
+    async def edit(self, gid: str) -> AsyncIterator[tuple[dict[str, Record], dict[str, Any]]]:
+        """隔离当前群的修改；写盘成功后再发布快照，失败不污染下一笔。"""
+        async with self._writer:
+            previous = self._data["groups"].get(gid) or {}
+            stats = self.daily_data(gid)
+            group, daily = deepcopy(previous), deepcopy(stats)
+            yield group, daily
+            if group == previous and daily == stats:
+                return
+            updated = self._data.copy()
+            if group != previous:
+                updated["groups"] = {**self._data["groups"], gid: group}
+            if daily != stats:
+                updated["daily"] = {**self._data.get("daily", {}), gid: daily}
+            payload = json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
+            # asyncio.to_thread 取消时后台线程仍会继续写；释放写锁前必须等替换结束。
+            write = asyncio.create_task(asyncio.to_thread(self._write_atomic, self.path, payload))
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                await write
+                self._data = updated
+                raise
+            self._data = updated
 
     # ---------- 读写 ----------
 
@@ -120,9 +150,9 @@ class JsonStore:
         target_name: str = "",
     ) -> Result:
         today = today or today_str(now)
-        async with self._lock(gid):
-            record = self.record(gid, uid)
-            result = apply_zap(
+        async with self.edit(gid) as (group, _):
+            record = group.setdefault(uid, new_record())
+            return apply_zap(
                 record,
                 actor,
                 roll,
@@ -132,26 +162,15 @@ class JsonStore:
                 actor_name=actor_name,
                 target_name=target_name,
             )
-            await self._flush_group(gid)
-            return result
 
     async def clear(self, gid: str, uid: str) -> bool:
-        async with self._lock(gid):
-            group = self.records(gid)
-            if uid not in group:
-                return False
-            del group[uid]
-            await self._flush_group(gid)
-            return True
+        async with self.edit(gid) as (group, _):
+            return group.pop(uid, None) is not None
 
     async def snapshot(self) -> dict[str, Any]:
         return json.loads(json.dumps(self._data, ensure_ascii=False))
 
     # ---------- 落盘 ----------
-
-    async def _flush_group(self, gid: str) -> None:
-        payload = json.dumps(self._data, ensure_ascii=False, indent=1)
-        await asyncio.to_thread(self._write_atomic, self.path, payload)
 
     def _write_atomic(self, path: Path, payload: str) -> None:
         tmp = path.with_name(path.name + ".tmp")

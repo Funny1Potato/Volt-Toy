@@ -26,7 +26,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from astrbot.api import AstrBotConfig, logger
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import At, Image, Plain, Reply
 from astrbot.api.star import Context, Star
 
@@ -34,6 +34,7 @@ from volt_toy_core import texts
 from volt_toy_core.avatars import MAX_AVATAR_BYTES, AvatarCache
 from volt_toy_core.fmt import kwh_text
 from volt_toy_core.render import info_text, rank_king, rank_kwh, rank_max, rank_top
+from volt_toy_core.report_card import Report
 from volt_toy_core.service import ZapRequest, ZapService
 from volt_toy_core.settings import Settings
 from volt_toy_core.state import RuntimeState
@@ -78,6 +79,15 @@ def _settings(config: AstrBotConfig | dict | None) -> Settings:
         value = data.get(key, default)
         return default if value is None else value
 
+    push = get("volt_daily_report", False)
+    if not isinstance(push, bool):
+        raise ValueError("volt_daily_report 必须是布尔值")
+    retention = get("volt_report_retention", 30)
+    if isinstance(retention, bool) or not isinstance(retention, int):
+        raise ValueError("volt_report_retention 必须是正整数")
+    probability = get("volt_backfire_prob", 0.01)
+    if isinstance(probability, bool) or not isinstance(probability, (int, float)):
+        raise ValueError("volt_backfire_prob 必须为 0 到 1 之间的概率")
     return Settings(
         receive_cap=int(get("volt_receive_cap", 25)),
         overload_window=int(get("volt_overload_window", 60)),
@@ -86,6 +96,10 @@ def _settings(config: AstrBotConfig | dict | None) -> Settings:
         daily_quota=int(get("volt_daily_quota", 0)),
         cooldown=int(get("volt_cooldown", 0)),
         crit_prob=float(get("volt_crit_prob", 0.15)),
+        backfire_prob=float(probability),
+        daily_report=push,
+        daily_report_time=str(get("volt_daily_report_time", "08:00")),
+        report_retention=retention,
         self_efficiency=float(get("volt_self_efficiency", 0.8)),
         price_per_kwh=float(get("volt_price_per_kwh", 0.55)),
         is_log=bool(get("volt_is_log", False)),
@@ -111,6 +125,16 @@ class VoltToy(Star):
 
         self._ready = False
         self._ready_lock = asyncio.Lock()
+        self._report_task: asyncio.Task[None] | None = None
+
+    async def initialize(self) -> None:
+        # 启动时恢复订阅，不能依赖重启后有人先发一条指令。
+        await self._ensure()
+        if self._report_task is None or self._report_task.done():
+            self._report_task = asyncio.create_task(
+                self.service.daily.run(self._deliver_report, logger.warning),
+                name="volt-toy-astrbot-daily",
+            )
 
     async def _ensure(self) -> None:
         if self._ready:
@@ -155,17 +179,12 @@ class VoltToy(Star):
                     return qq, str(getattr(component, "name", "") or qq)
         return None
 
-    def _avatar(self, event: AstrMessageEvent, uid: str) -> str:
+    async def _raw_avatar(self, platform: str, uid: str) -> bytes | None:
         if not self.config.get("volt_show_avatar", True):
-            return ""
-        if event.get_platform_name() not in QQ_PLATFORMS or not uid.isdigit():
-            return ""
-        return AVATAR_URL.format(uid=uid)
-
-    async def _avatar_image(self, event: AstrMessageEvent, uid: str, outcome) -> bytes | None:
-        url = self._avatar(event, uid)
-        if not url or outcome.roll is None:
             return None
+        if platform not in QQ_PLATFORMS or not uid.isdigit():
+            return None
+        url = AVATAR_URL.format(uid=uid)
 
         async def download() -> bytes | None:
             try:
@@ -174,9 +193,14 @@ class VoltToy(Star):
                 logger.debug(f"volt-toy: 头像下载失败，尝试旧缓存或回退文本: {error}")
                 return None
 
-        raw = await self._avatar_cache.get(
+        return await self._avatar_cache.get(
             url, download, enabled=self.config.get("volt_avatar_cache", True)
         )
+
+    async def _avatar_image(self, event: AstrMessageEvent, uid: str, outcome) -> bytes | None:
+        if outcome.roll is None:
+            return None
+        raw = await self._raw_avatar(event.get_platform_name(), uid)
         if raw is None:
             return None
         if self.config.get("volt_avatar_effect", True):
@@ -212,8 +236,72 @@ class VoltToy(Star):
             return at[0], at[1], at[0] == self._uid(event)
         replied = self._reply_target(event)
         if replied is not None:
-            return replied[0], replied[1], False
+            return replied[0], replied[1], replied[0] == self._uid(event)
         return self._uid(event), self._name(event), True
+
+    # ---------- 用电日报 ----------
+
+    def _report_route(self, event: AstrMessageEvent) -> dict[str, str] | None:
+        platform = event.get_platform_name()
+        # AstrBot QQ 官方适配器不能保证主动发送；群内查询不受影响。
+        if not event.get_group_id() or platform in {"qq_official", "qq_official_webhook"}:
+            return None
+        return {"origin": self._gid(event), "platform": platform}
+
+    async def _deliver_report(self, gid: str, route: dict[str, str], report: Report) -> bool:
+        origin = gid.split(":", 2)
+        if (
+            route.get("origin") != gid
+            or len(origin) != 3
+            or origin[1] != "GroupMessage"
+            or not origin[0]
+            or not origin[2]
+        ):
+            return False
+        platform = route["platform"]
+        text, image = await self.service.daily.message(
+            report, lambda uid: self._raw_avatar(platform, uid)
+        )
+        if image:
+            try:
+                return await self.context.send_message(
+                    gid, MessageChain(chain=[Image.fromBytes(image)])
+                )
+            except Exception as error:
+                logger.debug(f"volt-toy: 日报图片投递失败，回退文字: {error}")
+        return await self.context.send_message(gid, MessageChain(chain=[Plain(text)]))
+
+    async def _report_result(self, event: AstrMessageEvent, action: str):
+        await self._ensure()
+        if not event.get_group_id():
+            return event.plain_result("用电日报仅供群聊使用。")
+        platform = event.get_platform_name()
+        route = self._report_route(event)
+        if action == "开启" and route is None and event.is_admin():
+            return event.plain_result("此平台不支持主动推送，请用 /用电日报 手动查询。")
+        text, image = await self.service.daily.command(
+            self._gid(event),
+            action,
+            admin=bool(event.is_admin()),
+            route=route,
+            avatar=lambda uid: self._raw_avatar(platform, uid),
+        )
+        if image:
+            try:
+                return event.chain_result([Image.fromBytes(image)])
+            except Exception as error:
+                logger.debug(f"volt-toy: 构造日报图片失败，回退文字: {error}")
+        return event.plain_result(text)
+
+    @filter.command("zapdaily", alias={"用电日报", "电击日报", "供电日报"})
+    async def zapdaily(self, event: AstrMessageEvent, action: str = "昨日"):
+        """查看昨日用电日报；附加 开启、关闭 或 状态 管理订阅。"""
+        yield await self._report_result(event, action)
+
+    @filter.command("zaptoday", alias={"今日用电"})
+    async def zaptoday(self, event: AstrMessageEvent):
+        """查看今天的实时用电统计。"""
+        yield await self._report_result(event, "今日")
 
     # ---------- 指令 ----------
 
@@ -241,10 +329,12 @@ class VoltToy(Star):
                 target_name=target_name or target,
                 self_zap=self_zap,
                 privileged=bool(event.is_admin()),
+                route=self._report_route(event),
+                is_private=not event.get_group_id(),
             )
         )
 
-        avatar = await self._avatar_image(event, target, outcome) if outcome.ok else None
+        avatar = await self._avatar_image(event, outcome.target, outcome) if outcome.ok else None
         main_text = getattr(outcome, "main_text", "")
         stats_text = getattr(outcome, "stats_text", "")
         if avatar and main_text and stats_text:
@@ -355,4 +445,8 @@ class VoltToy(Star):
 
     async def terminate(self):
         """插件被停用时的清理钩子。"""
+        if self._report_task is not None:
+            self._report_task.cancel()
+            await asyncio.gather(self._report_task, return_exceptions=True)
+            self._report_task = None
         self._ready = False

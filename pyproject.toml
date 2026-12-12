@@ -41,7 +41,7 @@ build-backend = "hatchling.build"
 path = "nonebot_plugin_volt_toy/__init__.py"
 
 [tool.hatch.build.targets.wheel]
-# 插件与内核一起打包：volt_toy_core 只依赖标准库，随插件发布最省事
+# 插件与共享内核（含本地文案、日报渲染）一起打包
 packages = ["nonebot_plugin_volt_toy", "volt_toy_core"]
 
 [tool.hatch.build.targets.sdist]

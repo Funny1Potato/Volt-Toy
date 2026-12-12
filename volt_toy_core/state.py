@@ -42,6 +42,15 @@ class RuntimeState:
     def overload_left(self, gid: str, actor: str, now: float) -> float:
         return max(0.0, self.ban_until.get((gid, actor), 0.0) - now)
 
+    def will_trip(self, gid: str, actor: str, now: float, window: int, threshold: int) -> bool:
+        if threshold <= 0:
+            return False
+        actions = self.overload.get((gid, actor), ())
+        return (
+            len(actions) + 1 >= threshold
+            and sum(now - t <= window for t in actions) + 1 >= threshold
+        )
+
     def note_action(
         self, gid: str, actor: str, now: float, window: int, threshold: int, ban: int
     ) -> None:

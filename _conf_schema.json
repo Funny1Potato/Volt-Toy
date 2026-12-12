@@ -39,6 +39,31 @@
     "default": 0.15,
     "slider": { "min": 0, "max": 1, "step": 0.01 }
   },
+  "volt_backfire_prob": {
+    "description": "对其他群友施电时的反噬概率",
+    "hint": "0.01 表示 1%，0 关闭，1 必定反噬。主动电自己不触发。",
+    "type": "float",
+    "default": 0.01,
+    "slider": { "min": 0, "max": 1, "step": 0.01 }
+  },
+  "volt_daily_report": {
+    "description": "群聊默认推送昨日用电日报",
+    "hint": "默认仅允许手动查询；管理员可按群开启或关闭。需平台支持主动发送。",
+    "type": "bool",
+    "default": false
+  },
+  "volt_daily_report_time": {
+    "description": "用电日报推送时间",
+    "hint": "服务器本地时间，24 小时制 HH:MM。",
+    "type": "string",
+    "default": "08:00"
+  },
+  "volt_report_retention": {
+    "description": "封版日报保留天数",
+    "hint": "保留最近几个完整自然日（至少 1 天），不影响永久总榜。",
+    "type": "int",
+    "default": 30
+  },
   "volt_self_efficiency": {
     "description": "电自己的效率倍率",
     "type": "float",

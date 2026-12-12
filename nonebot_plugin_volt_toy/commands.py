@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from arclet.alconna import Alconna, Args
+from arclet.alconna import Alconna, AllParam, Args
 from nonebot import logger
 from nonebot.adapters import Bot, Event
 from nonebot_plugin_alconna import At, Image, Match, on_alconna
@@ -24,7 +24,7 @@ from volt_toy_core.fmt import kwh_text
 from volt_toy_core.render import info_text, rank_king, rank_kwh, rank_max, rank_top
 from volt_toy_core.service import ZapRequest
 
-from . import platform, runtime
+from . import daily, platform, runtime
 from .runtime import config, save_whitelist, settings, state
 
 _ALCONNA_REFS: list[Alconna] = []
@@ -43,6 +43,16 @@ zap_cmd = on_alconna(
     use_cmd_start=True,
     priority=10,
     block=True,
+)
+zapdaily_cmd = on_alconna(
+    _cmd("zapdaily", Args["action?", AllParam]),
+    aliases={"用电日报", "电击日报", "供电日报"},
+    use_cmd_start=True,
+    priority=11,
+    block=True,
+)
+zaptoday_cmd = on_alconna(
+    _cmd("zaptoday"), aliases={"今日用电"}, use_cmd_start=True, priority=11, block=True
 )
 zapkwh_cmd = on_alconna(
     _cmd("zapkwh"), aliases={"度数榜", "电费榜"}, use_cmd_start=True, priority=11, block=True
@@ -154,6 +164,8 @@ async def _handle_zap(bot: Bot, event: Event, target: Match[At]) -> None:
         target_name=target_name or target_id,
         self_zap=target_id == session.user_id,
         privileged=platform.is_admin(bot, session, session.user_id),
+        route=daily.route_for(bot, event, session),
+        is_private=session.is_private,
     )
     outcome = await runtime.service.zap(request)
 
@@ -163,7 +175,7 @@ async def _handle_zap(bot: Bot, event: Event, target: Match[At]) -> None:
             await platform.fetch_avatar(
                 bot,
                 session,
-                target_id,
+                outcome.target,
                 config.volt_avatar_timeout,
                 cache_enabled=config.volt_avatar_cache,
             )
@@ -189,7 +201,7 @@ async def _handle_zap(bot: Bot, event: Event, target: Match[At]) -> None:
     # 兼容旧内核：0.1.1 及以前的 Outcome 没有 main_text / stats_text。
     main_text = getattr(outcome, "main_text", "")
     stats_text = getattr(outcome, "stats_text", "")
-    if not main_text:
+    if outcome.ok and not main_text:
         logger.warning(
             "volt-toy: 内核版本过旧（Outcome 缺少 main_text），请升级 nonebot-plugin-volt-toy"
         )
@@ -203,6 +215,34 @@ async def _handle_zap(bot: Bot, event: Event, target: Match[At]) -> None:
         except Exception as error:
             logger.debug(f"volt-toy: 发送头像消息失败，回退文本: {error}")
     await UniMessage.text(outcome.text).send()
+
+
+async def _report(bot: Bot, event: Event, action: str) -> None:
+    session = await platform.resolve(bot, event)
+    if session is None:
+        await _reply(_NO_SESSION)
+        return
+    if session.is_private:
+        await _reply("用电日报仅限群聊使用。")
+        return
+    text, image = await runtime.service.daily.command(
+        session.key,
+        action,
+        admin=platform.is_admin(bot, session, session.user_id),
+        route=daily.route_for(bot, event, session),
+        avatar=daily.avatar_for(bot, session),
+    )
+    await daily.send_report(bot, event, text, image)
+
+
+@zapdaily_cmd.handle()
+async def _handle_daily(bot: Bot, event: Event, action: Match[UniMessage]) -> None:
+    await _report(bot, event, str(action.result).strip() if action.available else "昨日")
+
+
+@zaptoday_cmd.handle()
+async def _handle_today(bot: Bot, event: Event) -> None:
+    await _report(bot, event, "今日")
 
 
 @zapkwh_cmd.handle()

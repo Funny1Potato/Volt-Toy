@@ -11,6 +11,7 @@ from volt_toy_core.storage import JsonStore
 def build(tmp_path, **overrides):
     store = JsonStore(tmp_path / "zap.json")
     asyncio.run(store.load())
+    overrides.setdefault("backfire_prob", 0.0)
     settings = Settings(**overrides)
     state = RuntimeState()
     return ZapService(store, state, settings), store, state
@@ -45,6 +46,19 @@ def test_success_text_contains_totals(tmp_path) -> None:
         assert record["kwh"] > 0
 
     asyncio.run(scenario())
+
+
+def test_combo_and_crit_share_one_punchline(tmp_path, monkeypatch) -> None:
+    from volt_toy_core import service
+    from volt_toy_core.model import Roll
+
+    app, _, state = build(tmp_path)
+    state.mark_combo("g", "u", 999)
+    monkeypatch.setattr(service, "settle", lambda **kw: Roll(300, 1, 0.3, "工业", True, 1))
+    monkeypatch.setattr(service.texts, "pick", lambda key, **kw: key)
+    outcome = asyncio.run(app.zap(request(now=1000)))
+    assert outcome.main_text == "工业\n2 连 · crit"
+    assert "失败 0 次" not in outcome.stats_text
 
 
 def test_over_cap_marks_failure(tmp_path) -> None:

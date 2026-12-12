@@ -2,7 +2,7 @@
 
 - `get_session(bot, event)`：uninfo 的公开接口，适配器不支持时返回 None
 - `get_target(event, bot)`：alconna 的回落，只保证有会话 id
-- 会话键：`适配器slug:scene_path`，scene_path 由 uninfo 统一（群=群号，频道=父id_子id）
+- 群键：`适配器slug:scene_path`（群=群号，频道=父id_子id），私聊另按机器人隔离
 - 昵称/头像：uninfo 的 `User.name` / `User.avatar`，取不到再退回 id
 """
 
@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 from nonebot import get_driver, logger
 from nonebot.adapters import Bot, Event
-from nonebot_plugin_alconna.uniseg import At, UniMessage, get_target
+from nonebot_plugin_alconna.uniseg import At, Target, UniMessage, get_target
 from nonebot_plugin_uninfo import get_interface, get_session
 
 from volt_toy_core.avatars import MAX_AVATAR_BYTES, AvatarCache
@@ -89,6 +89,11 @@ def _role_fields(member: Any) -> tuple[str, str]:
     return str(getattr(role, "id", "") or ""), str(getattr(role, "name", "") or "")
 
 
+def _scene_key(bot: Bot, slug: str, path: str, private: bool) -> str:
+    # 群键保持兼容；私聊用户号可能恰好等于群号，不能合并记账或投递。
+    return f"private:{slug}:{bot.self_id}:{path}" if private else f"{slug}:{path}"
+
+
 async def _from_uninfo(bot: Bot, event: Event, session: Any) -> SceneInfo:
     scene = session.scene
     member = getattr(session, "member", None)
@@ -96,8 +101,9 @@ async def _from_uninfo(bot: Bot, event: Event, session: Any) -> SceneInfo:
     parent = getattr(scene, "parent", None) or scene
     slug = adapter_slug(session.adapter)
     role_id, role_name = _role_fields(member)
+    private = bool(scene.is_private)
     return SceneInfo(
-        key=f"{slug}:{session.scene_path}",
+        key=_scene_key(bot, slug, str(session.scene_path), private),
         slug=slug,
         scene_path=str(session.scene_path),
         chat_id=str(scene.id),
@@ -105,7 +111,7 @@ async def _from_uninfo(bot: Bot, event: Event, session: Any) -> SceneInfo:
         user_name=_user_name(user),
         card=str(getattr(member, "nick", "") or "").strip(),
         avatar=str(getattr(user, "avatar", "") or ""),
-        is_private=bool(getattr(scene, "is_private", False)),
+        is_private=private,
         is_channel=bool(getattr(scene, "is_channel", False)),
         adapter=bot.adapter.get_name(),
         role_id=role_id,
@@ -132,22 +138,42 @@ async def resolve(bot: Bot, event: Event) -> SceneInfo | None:
         logger.debug(f"volt-toy: uninfo 解析会话失败: {error}")
         session = None
 
-    if session is not None:
+    # uninfo 的会话缓存按事件 session_id 命中，可能来自另一机器人。
+    info = None
+    if session is not None and str(getattr(session, "self_id", "")) == bot.self_id:
         try:
-            return await _from_uninfo(bot, event, session)
+            info = await _from_uninfo(bot, event, session)
         except Exception as error:
             logger.debug(f"volt-toy: uninfo 会话结构异常: {error}")
 
-    try:
-        target = get_target(event, bot)
-    except Exception as error:
-        logger.debug(f"volt-toy: 无法解析会话: {error}")
-        return None
+    # OneBot 的群临时会话是私聊，但可能附带来源 group_id；uniseg 优先读群号。
+    slug = adapter_slug(bot.adapter.get_name())
+    if (slug == "onebot11" and getattr(event, "message_type", None) == "private") or (
+        slug == "onebot12" and getattr(event, "detail_type", None) == "private"
+    ):
+        if info is not None and info.is_private:
+            return info
+        uid = _event_user_id(event)
+        return from_target(bot, Target.user(uid), uid) if uid else None
+    if info is None:
+        try:
+            info = from_target(bot, get_target(event, bot), _event_user_id(event))
+        except Exception as error:
+            logger.debug(f"volt-toy: 无法解析会话: {error}")
+            return None
+    if info.slug == "onebot11" and not info.is_private:
+        # OneBot V11 每条消息都带当前身份，不能用缓存中可能已撤销的管理员权限。
+        info.role_id = ""
+        info.role_name = getattr(getattr(event, "sender", None), "role", None) or ""
+    return info
+
+
+def from_target(bot: Bot, target: Target, uid: str = "") -> SceneInfo:
+    """uniseg 会话回落与离线保存的日报地址使用同一套键。"""
     path = f"{target.parent_id}_{target.id}" if (target.channel and target.parent_id) else target.id
     slug = adapter_slug(bot.adapter.get_name())
-    uid = _event_user_id(event)
     return SceneInfo(
-        key=f"{slug}:{path}",
+        key=_scene_key(bot, slug, path, target.private),
         slug=slug,
         scene_path=str(path),
         chat_id=str(target.id),

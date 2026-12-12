@@ -28,19 +28,21 @@ class Result:
 
 def new_record() -> Record:
     return {
-        "num": 0,        # 受电总次数（含失败）
-        "fail": 0,       # 其中因超出上限而失败的数量
-        "kwh": 0.0,      # 成功部分累计度数
+        "num": 0,  # 受电总次数（含失败）
+        "fail": 0,  # 其中因超出上限而失败的数量
+        "kwh": 0.0,  # 成功部分累计度数
         "peak": 0.0,
         "peak_volt": 0.0,
         "peak_ah": 0.0,
-        "day": "",       # 今日计数所属日期
+        "day": "",  # 今日计数所属日期
         "day_num": 0,
         "day_fail": 0,
+        "backfires": 0,  # 真正回到自己身上的次数，不算主动自电
+        "day_backfires": 0,
         "first_by": "",  # 首个成功施电者
         "first_ts": 0.0,
         "last": 0.0,
-        "zap_by": {},    # {施电者: {count, first, peak}}
+        "zap_by": {},  # {施电者: {count, first, peak}}
     }
 
 
@@ -50,6 +52,11 @@ def roll_day(record: Record, today: str) -> None:
         record["day"] = today
         record["day_num"] = 0
         record["day_fail"] = 0
+        record["day_backfires"] = 0
+
+
+def at_cap(record: Record, today: str, cap: int) -> bool:
+    return cap > 0 and record.get("day") == today and int(record.get("day_num", 0)) >= cap
 
 
 def _zap_by(record: Record, actor: str, actor_name: str = "") -> dict[str, Any]:
@@ -62,11 +69,12 @@ def _zap_by(record: Record, actor: str, actor_name: str = "") -> dict[str, Any]:
     return entry
 
 
-def _mark_peak(record: Record, actor: str) -> None:
+def _mark_peak(record: Record, actor: str | None) -> None:
     for entry in record.get("zap_by", {}).values():
         if isinstance(entry, dict):
             entry["peak"] = False
-    _zap_by(record, actor)["peak"] = True
+    if actor is not None:
+        _zap_by(record, actor)["peak"] = True
 
 
 def apply_zap(
@@ -79,6 +87,7 @@ def apply_zap(
     now: float | None = None,
     actor_name: str = "",
     target_name: str = "",
+    backfire: bool = False,
 ) -> Result:
     """把一次抽取写进记录。
 
@@ -99,13 +108,17 @@ def apply_zap(
         record["day_fail"] = int(record.get("day_fail", 0)) + 1
         return Result(ok=False, reason="over_cap", kwh=0.0, tier=roll.tier)
 
-    entry = _zap_by(record, actor, actor_name)
-    entry["count"] = int(entry.get("count", 0)) + 1
-
-    if not record.get("first_by"):
-        record["first_by"] = actor
-        record["first_ts"] = now
-        entry["first"] = True
+    if backfire:
+        # 只计实际受电，不能占用首电、施电或电王成绩。
+        record["backfires"] = int(record.get("backfires", 0)) + 1
+        record["day_backfires"] = int(record.get("day_backfires", 0)) + 1
+    else:
+        entry = _zap_by(record, actor, actor_name)
+        entry["count"] = int(entry.get("count", 0)) + 1
+        if not record.get("first_by"):
+            record["first_by"] = actor
+            record["first_ts"] = now
+            entry["first"] = True
 
     record["kwh"] = round(float(record.get("kwh", 0.0)) + roll.kwh, 2)
 
@@ -113,7 +126,7 @@ def apply_zap(
         record["peak"] = roll.kwh
         record["peak_volt"] = float(roll.volt)
         record["peak_ah"] = roll.ah
-        _mark_peak(record, actor)
+        _mark_peak(record, None if backfire else actor)
 
     return Result(ok=True, reason="ok", kwh=roll.kwh, tier=roll.tier)
 

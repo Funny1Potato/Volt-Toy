@@ -1,19 +1,20 @@
-"""业务编排：一次 zap 从校验到出文案，框架适配层只负责收发。
-
-这样 nonebot 与 astrbot 的差异只剩「谁在哪个群、叫什么名字、怎么发消息」。
-"""
+"""一次指令只结算一次。两个适配器按 Outcome.target 而非请求目标取头像。"""
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from random import random
 
 from . import texts
+from .daily import DailyService, Route
+from .daily_stats import Data, open_day, record_hit, record_trip, rollover
 from .fmt import fee_text, kwh_text, span_text
 from .model import Roll, settle
+from .records import Record, apply_zap, at_cap, new_record
 from .settings import Settings
 from .state import RuntimeState
-from .storage import JsonStore, JsonlLog, today_str
+from .storage import JsonlLog, JsonStore, today_str
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +27,8 @@ class ZapRequest:
     self_zap: bool = False
     privileged: bool = False
     now: float | None = None
+    route: Route | None = None
+    is_private: bool = False
 
 
 @dataclass(slots=True)
@@ -33,11 +36,8 @@ class Outcome:
     ok: bool
     reason: str
     text: str
-    """完整文本（main_text + stats_text），供不能插图或不需要分段的场景使用。"""
     main_text: str = ""
-    """被电文案（档位 + 连击/暴击附加），发送时放在头像前面。"""
     stats_text: str = ""
-    """统计行，发送时放在头像后面。"""
     roll: Roll | None = None
     target: str = ""
     kwh: float = 0.0
@@ -45,6 +45,7 @@ class Outcome:
     fails: int = 0
     count: int = 0
     extra: dict[str, object] = field(default_factory=dict)
+    backfire: bool = False
 
 
 class ZapService:
@@ -60,168 +61,214 @@ class ZapService:
         self.state = state
         self.settings = settings
         self.log = log
-
-    # ---------- 文案辅助 ----------
+        self.daily = DailyService(store, state, settings)
 
     def _values(self, req: ZapRequest, **extra: object) -> dict[str, object]:
-        values: dict[str, object] = {
+        return {
             "actor": req.actor_name or req.actor,
             "target": req.target_name or req.target,
-            "n": 0,
-            "total": "0.00",
-            "fail": 0,
-            "fee": "0.00",
             "cap": self.settings.receive_cap,
             "name": req.target_name or req.target,
+            **extra,
         }
-        values.update(extra)
-        return values
 
-    def _blocked(self, reason: str, pool: str, req: ZapRequest, **extra: object) -> Outcome:
-        text = texts.render(texts.pick(pool, scope=req.gid), **self._values(req, **extra))
+    def _blocked(self, reason: str, req: ZapRequest, **extra: object) -> Outcome:
+        text = texts.render(texts.pick(reason, scope=req.gid), **self._values(req, **extra))
         return Outcome(ok=False, reason=reason, text=text, target=req.target)
 
-    # ---------- 主流程 ----------
-
-    async def zap(self, req: ZapRequest) -> Outcome:
-        now = time.time() if req.now is None else req.now
-        settings = self.settings
-
-        if not self.state.group_enabled(req.gid, settings.group_default_enabled):
-            return Outcome(ok=False, reason="disabled", text="本群已关闭用电业务。", target=req.target)
-
+    def _check(self, req: ZapRequest, now: float, self_zap: bool) -> Outcome | None:
+        cfg = self.settings
+        if not self.state.group_enabled(req.gid, cfg.group_default_enabled):
+            return Outcome(False, "disabled", "本群已关闭用电业务。", target=req.target)
         if req.target in self.state.whitelist and not req.privileged:
-            return self._blocked("immune", "immune", req)
-
+            return self._blocked("immune", req)
         ban_left = self.state.overload_left(req.gid, req.actor, now)
         if ban_left > 0:
             minutes, seconds = span_text(ban_left)
-            return self._blocked("overload", "overload", req, m=minutes, s=seconds)
+            return self._blocked("overload", req, m=minutes, s=seconds)
+        cooldown = self.state.cooldown_left(req.gid, req.target, now, cfg.cooldown)
+        if cooldown > 0:
+            return self._blocked("cooldown", req, s=int(cooldown) + 1)
+        if not self_zap and self.state.quota_left(req.gid, req.actor, now, cfg.daily_quota) == 0:
+            return self._blocked("quota", req, used=cfg.daily_quota, quota=cfg.daily_quota)
+        return None
 
-        cooldown_left = self.state.cooldown_left(req.gid, req.target, now, settings.cooldown)
-        if cooldown_left > 0:
-            return self._blocked("cooldown", "cooldown", req, s=int(cooldown_left) + 1)
+    async def zap(self, req: ZapRequest) -> Outcome:
+        cfg = self.settings
+        self_zap = req.actor == req.target or req.self_zap
+        # 锁内判定上限和反噬、更新日报与总账；锁外才做网络、图片和审计 I/O。
+        async with self.store.edit(req.gid) as (group, daily):
+            now = time.time() if req.now is None else req.now
+            if blocked := self._check(req, now, self_zap):
+                return blocked
+            today = today_str(now)
+            if not req.is_private:
+                rollover(daily, req.gid, today, cfg)
+                if req.route and daily.get("enabled", cfg.daily_report) and not daily.get("route"):
+                    daily["route"] = req.route.copy()
+                if cfg.overload_ban > 0 and self.state.will_trip(
+                    req.gid, req.actor, now, cfg.overload_window, cfg.overload_threshold
+                ):
+                    record_trip(open_day(daily, today), req.actor, req.actor_name)
+            outcome = self._settle(req, group, daily, now, today, self_zap)
 
-        quota_left = self.state.quota_left(req.gid, req.actor, now, settings.daily_quota)
-        if quota_left == 0:
-            return self._blocked(
-                "quota", "quota", req, used=settings.daily_quota, quota=settings.daily_quota
+        # 没有在提交与更新热状态之间 await，后一条请求一定能看到本次消耗。
+        self.state.note_action(
+            req.gid, req.actor, now, cfg.overload_window, cfg.overload_threshold, cfg.overload_ban
+        )
+        if not self_zap:
+            self.state.consume_quota(req.gid, req.actor, now, cfg.daily_quota)
+        if outcome.roll is not None:
+            self.state.mark_combo(req.gid, outcome.target, now)
+            self.state.cooldown_at[(req.gid, outcome.target)] = now
+        await self._write_log(req, outcome, now)
+        return outcome
+
+    def _settle(
+        self,
+        req: ZapRequest,
+        group: dict[str, Record],
+        daily: Data,
+        now: float,
+        today: str,
+        self_zap: bool,
+    ) -> Outcome:
+        cfg = self.settings
+        # 超限仍走原有的「一次失败」分支，不能靠反噬绕开它。
+        backfire = (
+            not self_zap
+            and not req.is_private
+            and cfg.backfire_prob > 0
+            and not at_cap(group.get(req.target, {}), today, cfg.receive_cap)
+            and random() < cfg.backfire_prob
+        )
+        uid = req.actor if backfire else req.target
+        name = (req.actor_name if backfire else req.target_name) or uid
+        if backfire and (
+            uid in self.state.whitelist
+            or at_cap(group.get(uid, {}), today, cfg.receive_cap)
+            or self.state.cooldown_left(req.gid, uid, now, cfg.cooldown) > 0
+        ):
+            return Outcome(
+                False,
+                "backfire_blocked",
+                f"【反噬跳闸】线路接反，但「{name}」处于保护中。双方均未受电。",
+                target=uid,
+                backfire=True,
             )
-
-        combo = self.state.combo_count(req.gid, req.target, now)
+        combo = self.state.combo_count(req.gid, uid, now)
         roll = settle(
             combo=combo,
-            self_zap=req.self_zap,
-            crit_prob=settings.crit_prob,
-            self_efficiency=settings.self_efficiency,
+            self_zap=self_zap,
+            crit_prob=cfg.crit_prob,
+            self_efficiency=cfg.self_efficiency,
         )
-
-        result = await self.store.apply(
-            req.gid,
-            req.target,
+        record = group.setdefault(uid, new_record())
+        result = apply_zap(
+            record,
             req.actor,
             roll,
-            cap=settings.receive_cap,
+            cap=cfg.receive_cap,
+            today=today,
             now=now,
             actor_name=req.actor_name,
-            target_name=req.target_name,
+            target_name=name,
+            backfire=backfire,
         )
-        record = self.store.record(req.gid, req.target)
-
-        self.state.mark_combo(req.gid, req.target, now)
-        self.state.note_action(
-            req.gid,
-            req.actor,
-            now,
-            settings.overload_window,
-            settings.overload_threshold,
-            settings.overload_ban,
-        )
-        self.state.consume_quota(req.gid, req.actor, now, settings.daily_quota)
-        self.state.cooldown_at[(req.gid, req.target)] = now
-
+        pool, seconds = "over_cap", 0
+        if result.ok and req.is_private:
+            pool = "self" if self_zap else roll.tier
+        elif result.ok:
+            pool, seconds = record_hit(
+                open_day(daily, today),
+                actor=req.actor,
+                actor_name=req.actor_name,
+                intended=req.target,
+                intended_name=req.target_name,
+                roll=roll,
+                now=now,
+                backfire=backfire,
+            )
         total = float(record.get("kwh", 0.0))
+        n, fail = int(record["num"]), int(record.get("fail", 0))
         values = self._values(
             req,
             v=roll.volt,
             ah=roll.ah,
+            tier=roll.tier,
             kwh=kwh_text(roll.kwh),
-            n=record.get("num", 0),
+            n=n,
             total=kwh_text(total),
-            fail=record.get("fail", 0),
-            fee=fee_text(settings.fee(total)),
+            fail=fail,
+            fee=fee_text(cfg.fee(roll.kwh)),
             combo=combo + 1,
+            seconds=seconds,
+            backfires=record.get("day_backfires", 0),
         )
-
+        # 只细分文案池，不改变抽取、账本或日报的事件类型。
+        copy_pool = pool
+        if backfire and roll.crit and roll.tier == "雷击":
+            copy_pool = "backfire_jackpot"
+        elif pool == "backfire" and record["day_backfires"] > 1:
+            copy_pool = "backfire_again"
+        template = texts.pick(copy_pool, scope=req.gid)
+        head = texts.render(template, **values)
         if not result.ok:
-            head = texts.render(texts.pick("over_cap", scope=req.gid), **values)
-            tail = (
-                f"「{values['target']}」共被电 {values['n']} 次，"
-                f"其中 {values['fail']} 次失败，实际计量 {values['total']} 度。"
-            )
-            await self._write_log(req, roll, False, now)
-            return Outcome(
-                ok=False,
-                reason=result.reason,
-                text=head + "\n" + tail,
-                main_text=head,
-                stats_text=tail,
-                roll=roll,
-                target=req.target,
-                total=total,
-                fails=int(values["fail"]),
-                count=int(values["n"]),
-            )
-
-        if req.self_zap:
-            head = texts.render(texts.pick("self", scope=req.gid), **values)
+            stats = f"「{name}」共被电 {n} 次，其中 {fail} 次失败，实际计量 {total:.2f} 度。"
         else:
-            head = texts.render(texts.pick_tier(roll.tier, scope=req.gid), **values)
-
-        parts = [head]
-        if combo + 1 >= 2:
-            parts.append(texts.render(texts.pick("combo", scope=req.gid), **values))
-        if roll.crit:
-            parts.append(texts.render(texts.pick("crit", scope=req.gid), **values))
-        main_text = "\n".join(parts)
-        stats_text = (
-            f"「{values['target']}」第 {values['n']} 次受电，累计 {values['total']} 度"
-            f"（约 {values['fee']} 元），失败 {values['fail']} 次。"
-        )
-
-        await self._write_log(req, roll, result.ok, now)
-
+            if backfire:
+                # 反噬自带对白，连击与暴击只进标题，不在包袱后面追加旁白。
+                label = f"反噬 · {roll.tier}" + (" · 暴击" if roll.crit else "")
+                if combo:
+                    label += f" · {combo + 1} 连"
+                head = f"【{label}】{roll.volt}V / {roll.ah:.2f}Ah / {roll.kwh:.2f} 度\n{head}"
+            elif roll.crit or combo:
+                # 同时发生时只接一句，避免两句随机旁白互相打架。
+                line = texts.pick("crit" if roll.crit else "combo", scope=req.gid)
+                prefix = f"{combo + 1} 连 · " if combo and roll.crit else ""
+                head += f"\n{prefix}{line}"
+            stats = f"「{name}」第 {n} 次受电，累计 {total:.2f} 度（约 {cfg.fee(total):.2f} 元）"
+            if fail:
+                stats += f"，失败 {fail} 次"
+            if backfire and "{backfires}" not in template:
+                stats += f"，今日反噬 {record['day_backfires']} 次"
+            stats += "。"
         return Outcome(
-            ok=True,
-            reason=result.reason,
-            text=main_text + "\n" + stats_text,
-            main_text=main_text,
-            stats_text=stats_text,
+            ok=result.ok,
+            reason="backfire" if backfire else result.reason,
+            text=f"{head}\n{stats}",
+            main_text=head,
+            stats_text=stats,
             roll=roll,
-            target=req.target,
-            kwh=roll.kwh,
+            target=uid,
+            kwh=result.kwh,
             total=total,
-            fails=int(values["fail"]),
-            count=int(values["n"]),
-            extra={"tier": roll.tier},
+            fails=fail,
+            count=n,
+            backfire=backfire,
+            extra={"tier": roll.tier, "scene": pool},
         )
 
-    async def _write_log(self, req: ZapRequest, roll: Roll, ok: bool, now: float) -> None:
+    async def _write_log(self, req: ZapRequest, outcome: Outcome, now: float) -> None:
         if not self.settings.is_log or self.log is None:
             return
+        roll = outcome.roll
         await self.log.append(
             {
                 "ts": round(now, 3),
                 "gid": req.gid,
                 "actor": req.actor,
-                "target": req.target,
-                "v": roll.volt,
-                "ah": roll.ah,
-                "kwh": roll.kwh,
-                "tier": roll.tier,
-                "crit": roll.crit,
-                "combo": roll.combo,
-                "result": "ok" if ok else "fail",
+                "target": outcome.target,
+                "intended": req.target,
+                "backfire": outcome.backfire,
+                "v": roll.volt if roll else 0,
+                "ah": roll.ah if roll else 0,
+                "kwh": outcome.kwh,
+                "tier": roll.tier if roll else "",
+                "crit": roll.crit if roll else False,
+                "combo": roll.combo if roll else 0,
+                "result": "ok" if outcome.ok else "fail",
+                "reason": outcome.reason,
                 "date": today_str(now),
             }
         )

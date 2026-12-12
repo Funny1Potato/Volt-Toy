@@ -1,10 +1,9 @@
 """Volt-Toy —— 电击群友。
 
-v0.1 只做手动电：施电、记账、榜单、管理。
-图片检测留了挂点，暂不实现。
+手动施电、反噬、记账、榜单、日报与管理。
 """
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 from nonebot import require
 
@@ -24,7 +23,8 @@ __plugin_meta__ = PluginMetadata(
     usage=(
         "zap [@目标] —— 施电，不 @ 则电自己\n"
         "zapkwh / zaptop / zapmax / zapking —— 度数 / 次数 / 峰值 / 电王榜\n"
-        "zapinfo [@目标] —— 个人用电档案\n"
+        "zapinfo [@目标] —— 个人用电档案与反噬记录\n"
+        "zapdaily [开启|关闭|状态] / zaptoday —— 昨日与今日用电日报\n"
         "zapclear / zapnodo / zapon / zapoff —— 管理"
     ),
     type="application",
