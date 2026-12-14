@@ -3,7 +3,7 @@
 手动施电、反噬、记账、榜单、日报与管理。
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 from nonebot import require
 

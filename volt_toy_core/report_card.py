@@ -6,6 +6,7 @@ import io
 import os
 import unicodedata
 from dataclasses import dataclass
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .avatars import MAX_AVATAR_BYTES
 from .fmt import fee_text, kwh_text
+from .report_art import COPPER, INK, MUTED, PAPER, RULE, TEAL, logo, meter, paper, trace
 
 
 @dataclass(frozen=True)
@@ -38,7 +40,6 @@ class Report:
 
 
 _PERIODS = tuple(f"{hour:02d}-{hour + 4:02d}" for hour in range(0, 24, 4))
-_PAPER, _INK, _BLUE, _LIGHT, _RULE = "#F7F2EB", "#192E57", "#334EAC", "#7096D1", "#BAD6EB"
 
 
 def _clean(value: str, limit: int = 160) -> str:
@@ -79,6 +80,7 @@ def _fonts() -> tuple[Path, ...]:
         return (Path(path).expanduser(),)
     windows = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     return (
+        windows / "NotoSansSC-VF.ttf",
         windows / "msyh.ttc",
         windows / "simhei.ttf",
         windows / "simsun.ttc",
@@ -89,20 +91,30 @@ def _fonts() -> tuple[Path, ...]:
         Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
         Path("/System/Library/Fonts/PingFang.ttc"),
         Path("/System/Library/Fonts/STHeiti Light.ttc"),
+        windows / "NotoSerifSC-VF.ttf",
+        Path("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc"),
+        Path("/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc"),
+        Path("/usr/share/fonts/google-noto-cjk/NotoSerifCJK-Regular.ttc"),
+        Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
     )
 
 
 def _font() -> ImageFont.FreeTypeFont:
     # 能打开不代表有中文。用未分配码位的缺字字形检查固定版面，拒绝空白或方框。
     required = set(
-        "供电局日报今日实时昨日刊头条成功次数用电量度预估电费元反噬荣誉榜"
-        "本期暂无上榜群友匿名高峰各时段寄语0123456789-./…·VOLTTOYPOWERDAILYHALLOFFAME"
+        "供电局日报今日实时昨日结算成功次数用电量度电费约元反噬群聊抄表单"
+        "本期暂无上榜群友匿名值班记录分曲线每小时称号员留言已星期一二三四五六"
+        "0123456789-./…·VOLTTOYkWh"
     )
     for path in _fonts():
         try:
             if not path.is_file():
                 continue
-            font = ImageFont.truetype(str(path), 32, layout_engine=ImageFont.Layout.BASIC)
+            # Noto CJK 合集第 0 面是日文，第 2 面是简体中文。
+            index = 2 if path.name in {"NotoSerifCJK-Regular.ttc", "NotoSansCJK-Regular.ttc"} else 0
+            font = ImageFont.truetype(
+                str(path), 32, index=index, layout_engine=ImageFont.Layout.BASIC
+            )
             missing = bytes(font.getmask("\uffff"))
             if all(bytes(font.getmask(c)) not in (b"", missing) for c in required):
                 return font
@@ -153,17 +165,11 @@ def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int, rows: int) -> lis
                 lo = mid
             else:
                 hi = mid
-        if row == rows - 2:
+        if row < rows - 1:
             lo = _break_at(text, lo, font, width)
         lines.append(text[:lo].rstrip() + suffix)
         text = text[lo:].lstrip()
     return lines
-
-
-def _bolt(draw: ImageDraw.ImageDraw, x: int, y: int, size: int) -> None:
-    draw.ellipse((x, y, x + size, y + size), fill=_BLUE)
-    points = [(53, 13), (76, 13), (54, 44), (74, 44), (31, 89), (44, 55), (26, 55)]
-    draw.polygon([(x + dx * size / 100, y + dy * size / 100) for dx, dy in points], fill=_PAPER)
 
 
 def _portrait(image: Image.Image, x: int, y: int, raw: bytes | None) -> None:
@@ -176,7 +182,7 @@ def _portrait(image: Image.Image, x: int, y: int, raw: bytes | None) -> None:
                     mask = Image.new("L", (size, size))
                     ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
                     image.paste(
-                        Image.alpha_composite(Image.new("RGBA", face.size, _RULE), face),
+                        Image.alpha_composite(Image.new("RGBA", face.size, PAPER), face),
                         (x, y),
                         mask,
                     )
@@ -184,37 +190,25 @@ def _portrait(image: Image.Image, x: int, y: int, raw: bytes | None) -> None:
         except Exception:
             # 单个头像的格式、解码错误不能吞掉整份日报。
             pass
-    _bolt(ImageDraw.Draw(image), x, y, size)
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((x, y, x + size - 1, y + size - 1), "#E3F0EA", RULE, 2)
+    bolt = [(33, 10), (16, 34), (28, 34), (24, 51), (44, 24), (31, 24)]
+    draw.polygon([(x + u, y + v) for u, v in bolt], TEAL)
 
 
-def _grid(draw: ImageDraw.ImageDraw) -> None:
-    """刊头的输电塔与两侧悬垂的电缆。"""
-    cables = {}
-    for x, y in ((692, 61), (782, 115)):
-        h = 192 - y
-        for sign in (-1, 1):
-            draw.line((x, y, x + sign * h * 0.16, 192), _LIGHT, 2)
-            dx = sign * h * 0.032
-            for i in range(1, 5):
-                draw.line(
-                    (x + i * dx, y + i * h / 5, x - (i + 1) * dx, y + (i + 1) * h / 5), _LIGHT, 2
-                )
-            for n in (1, 2):
-                arm = x + sign * h * (0.16 + n * 0.05)
-                top = y + n * h / 5
-                draw.line([(x, top), (arm, top), (x, top - h / 12)], _LIGHT, 2)
-                draw.line((arm, top, arm, top + 6), _LIGHT, 2)
-                if (sign, n) in cables:
-                    a, b = cables[sign, n]
-                    draw.line(
-                        [
-                            (a + (arm - a) * t, b + (top + 6 - b) * t + 68 * t * (1 - t))
-                            for t in (i / 20 for i in range(21))
-                        ],
-                        _LIGHT,
-                        2,
-                    )
-                cables[sign, n] = arm, top + 6
+def _stamp(image: Image.Image, y: int, face: ImageFont.FreeTypeFont, live: bool) -> None:
+    """存根上的抄表章，实时读数与昨日结算分开标记。"""
+    mark = Image.new("RGBA", (216, 88))
+    d = ImageDraw.Draw(mark)
+    ink = "#4A8880"
+    d.rounded_rectangle((3, 3, 212, 84), 9, outline=ink, width=4)
+    d.rounded_rectangle((10, 10, 205, 77), 4, outline=ink, width=1)
+    value = "已抄表" if live else "已结算"
+    _, top, _, bottom = face.getbbox(value)
+    d.text((123, 44 - (top + bottom) // 2), value, ink, face, anchor="ma")
+    d.line([(26, 44), (37, 56), (55, 30)], ink, 6, joint="curve")
+    mark = mark.rotate(7, resample=Image.Resampling.BICUBIC, expand=True)
+    image.paste(mark, (1000 - mark.width, y - mark.height // 2), mark)
 
 
 def render_png(report: Report, avatars: dict[str, bytes]) -> bytes:
@@ -233,17 +227,32 @@ def render_png(report: Report, avatars: dict[str, bytes]) -> bytes:
             glyph(c) for c in _clean(value) if unicodedata.category(c) not in {"Cf", "Mn"}
         )
 
-    @lru_cache(maxsize=24)
-    def font(size: int) -> ImageFont.FreeTypeFont:
-        return base.font_variant(size=size)
+    try:
+        axes = base.get_variation_axes()
+    except (OSError, NotImplementedError, AttributeError):  # 静态字体或不支持可变字重的 FreeType
+        axes = []
+    weight_axis = next((a for a in axes if a["name"] == b"Weight"), None)
 
-    headline = _wrap(printable(report.headline), font(38), 830, 2)
-    tip = _wrap(printable(report.tip), font(30), 770, 2)
-    first = 312 + (len(headline) - 1) * 50
+    @lru_cache(maxsize=32)
+    def font(size: int, weight: int = 550) -> ImageFont.FreeTypeFont:
+        face = base.font_variant(size=size)
+        if weight_axis:
+            weights = [a["default"] for a in axes]
+            weights[axes.index(weight_axis)] = min(
+                weight_axis["maximum"], max(weight_axis["minimum"], weight)
+            )
+            face.set_variation_by_axes(weights)
+        return face
+
+    day = date.fromisoformat(report.day)
+    headline = _wrap(printable(report.headline), font(34), 738, 3)
+    tip = _wrap(printable(report.tip), font(29), 666, 2)
     awards = report.awards[:5]
-    chart = first + 262 + 88 * max(1, len(awards))
-    bottom = chart + 426 + (len(tip) - 1) * 42
-    image = Image.new("RGB", (1080, bottom), _PAPER)
+    chart = 658 + (len(headline) - 1) * 48
+    board = chart + 294
+    stub = board + 66 + 90 * max(1, len(awards))
+    bottom = stub + 158 + (len(tip) - 1) * 42
+    image = paper(bottom)
     draw = ImageDraw.Draw(image)
 
     def label(
@@ -251,86 +260,97 @@ def render_png(report: Report, avatars: dict[str, bytes]) -> bytes:
         y: int,
         value: str,
         size: int,
-        color: str = _INK,
+        color: str = INK,
         *,
         align: str = "l",
-        bold: int = 0,
+        weight: int = 550,
         width: int = 0,
     ) -> None:
-        face = font(size)
+        face = font(size, weight)
         if width:
             value = _wrap(value, face, width, 1)[0]
         _, top, _, end = face.getbbox(value)
+        stroke = 0 if weight_axis or weight < 650 or size < 30 else max(1, size // 36)
         draw.text(
-            (x, y - (top + end) // 2), value, color, face, anchor=align + "a", stroke_width=bold
+            (x, y - (top + end) // 2), value, color, face, anchor=align + "a", stroke_width=stroke
         )
 
-    def rule(y: int, color: str = _RULE, weight: int = 1) -> None:
-        draw.line((54, y, 1026, y), color, weight)
+    def fit(value: str, size: int, width: int) -> int:
+        length = font(size, 700).getlength(value)
+        return max(22, int(size * width / length)) if length > width else size
 
-    rule(38, _BLUE, 6)
-    _bolt(draw, 54, 70, 104)
-    label(180, 101, "供电局日报", 78, _BLUE, bold=3)
-    label(184, 165, "V O L T   T O Y    /    P O W E R   D A I L Y", 19, _BLUE, width=435)
-    _grid(draw)
-    draw.rectangle((854, 75, 1026, 119), _BLUE)
-    label(940, 97, "今日实时" if report.live else "昨日刊", 26, _PAPER, align="m")
-    label(1026, 155, report.day, 32, _BLUE, align="r", bold=1)
-    rule(196, _BLUE, 4)
-    rule(204, _BLUE)
-    draw.rectangle((54, 238, 162, 284), _BLUE)
-    label(108, 261, "头条", 29, _PAPER, align="m")
-    for i, line in enumerate(headline):
-        label(188, 261 + i * 50, line, 38, bold=1)
+    # 抄表日期取统计日，查历史记录时也不使用当前机器日期。
+    emblem = logo()
+    image.paste(emblem, (76, 49), emblem)
+    label(200, 78, "供电局日报", 66, weight=850)
+    label(203, 137, "V O L T  T O Y   /   群聊抄表单", 22, TEAL, width=410)
+    label(1000, 80, day.strftime("%Y.%m.%d"), 42, align="r", weight=700)
+    label(837, 136, "星期" + "一二三四五六日"[day.weekday()], 26, MUTED, align="r")
+    draw.ellipse((866, 130, 878, 142), TEAL if report.live else MUTED)
+    label(1000, 136, "今日实时" if report.live else "昨日结算", 26, TEAL, align="r", weight=650)
 
-    draw.rectangle((54, first, 1026, first + 156), _BLUE)
-    metrics = (
-        ("成功 / 次", str(report.count)),
-        ("用电量 / 度", kwh_text(report.kwh)),
-        ("预估电费 / 元", fee_text(report.fee)),
-        ("反噬 / 次", str(report.backfires)),
+    # 读数窗只展示当天电量，右侧三项保持原有计费和记账口径。
+    for x, value, color, size in meter(image, 186, kwh_text(report.kwh)):
+        label(x, 326, value, fit(value, size, 450), color, align="m", weight=700, width=450)
+    label(124, 235, "本群用电量", 32, weight=700)
+    label(608, 235, "kWh / 度", 25, MUTED, align="r")
+    entries = (
+        ("成功", f"{report.count} 次"),
+        ("反噬", f"{report.backfires} 次"),
+        ("电费", f"约 {fee_text(report.fee)} 元"),
     )
-    for i, (title, value) in enumerate(metrics):
-        x = 54 + i * 243
-        if i:
-            draw.line((x, first + 32, x, first + 124), _LIGHT, 2)
-        label(x + 121, first + 40, title, 26, _PAPER, align="m")
-        size = min(56, max(22, int(56 * 216 / font(56).getlength(value))))
-        label(x + 121, first + 102, value, size, _PAPER, align="m", bold=1, width=222)
+    for i, (title, value) in enumerate(entries):
+        y = 248 + i * 74
+        label(678, y, title, 29, MUTED)
+        label(950, y, value, fit(value, 36, 198), align="r", weight=700, width=198)
 
-    label(54, first + 217, "荣誉榜", 38, _BLUE, bold=1)
-    label(1026, first + 217, "HALL OF FAME", 22, _BLUE, align="r")
-    rule(first + 258, _BLUE, 3)
+    draw.rounded_rectangle((82, 501, 89, 538), 3, COPPER)
+    label(106, 519, "值班记录", 31, COPPER, weight=700)
+    for i, line in enumerate(headline):
+        label(261, 519 + i * 48, line, 34)
+
+    # 曲线纵轴是成功次数，不用度数或预估电费推测单个时段的负荷。
+    draw.line((80, chart - 82, 1000, chart - 82), RULE, 2)
+    label(80, chart - 32, "分时曲线", 38, weight=750)
+    label(1000, chart - 32, "每 4 小时成功次数", 26, MUTED, align="r")
+    points = trace(image, chart, report.slots)
+    peak = max(report.slots)
+    for (x, y), period, count in zip(points, _PERIODS, report.slots, strict=True):
+        color = COPPER if count and count == peak else INK
+        # 让网格线在读数两侧断开，避免穿过数字。
+        number = str(count)
+        size = fit(number, 31, 108)
+        half = min(54, round(font(size, 700).getlength(number) / 2)) + 5
+        draw.rectangle((x - half, y - 53, x + half, y - 19), PAPER)
+        label(x, y - 36, number, size, color, align="m", weight=700, width=108)
+        label(x, chart + 226, period, 27, MUTED, align="m")
+
+    label(80, board, "上榜群友", 38, weight=750)
+    label(534, board, "称号", 27, MUTED)
+    label(1000, board, "记录", 27, MUTED, align="r")
+    draw.line((80, board + 42, 1000, board + 42), TEAL, 3)
     if not awards:
-        label(540, first + 303, "本期暂无上榜群友", 30, align="m")
+        label(540, board + 87, "本期暂无上榜群友", 32, MUTED, align="m")
     for i, award in enumerate(awards):
-        y = first + 303 + i * 88
+        y = board + 87 + i * 90
         if i:
-            rule(y - 44)
-        label(56, y, printable(award.title), 31, _BLUE, bold=1, width=232)
-        _portrait(image, 300, y - 30, avatars.get(award.uid))
+            draw.line((80, y - 45, 1000, y - 45), RULE, 1)
+        _portrait(image, 82, y - 30, avatars.get(award.uid))
         name = printable(_name(award))
         if not name.strip(" ·…"):
             name = printable(award.uid) or "匿名群友"
-        label(384, y, name, 32, width=392)
-        label(1024, y, printable(award.value), 32, align="r", bold=1, width=224)
-    rule(chart)
+        label(166, y, name, 33, width=344)
+        label(534, y, printable(award.title), 32, TEAL, width=180)
+        value = printable(award.value)
+        label(1000, y, value, fit(value, 35, 256), align="r", weight=700, width=256)
 
-    label(54, chart + 56, "用电高峰", 38, _BLUE, bold=1)
-    label(1026, chart + 56, "各时段成功次数 / 次", 25, _BLUE, align="r")
-    peak = max(report.slots)
-    for i, (period, count) in enumerate(zip(_PERIODS, report.slots, strict=True)):
-        x = 135 + i * 162
-        y = chart + 244 - round(112 * count / peak) if peak else chart + 244
-        if count:
-            draw.rectangle((x - 45, y, x + 45, chart + 244), _BLUE if count == peak else _LIGHT)
-        label(x, y - 24, str(count), 28, align="m", bold=1, width=150)
-        label(x, chart + 275, period, 26, align="m")
-    rule(chart + 244, _BLUE, 2)
-    rule(chart + 322, _BLUE, 3)
-    label(54, chart + 368, "供电局寄语", 29, _BLUE, bold=1)
+    draw.rectangle((41, stub, 1037, bottom), "#ECF4EE")
+    for x in range(46, 1028, 24):
+        draw.line((x, stub, x + 12, stub), "#90ABA4", 2)
+    label(80, stub + 47, "抄表员留言", 27, TEAL, weight=700)
     for i, line in enumerate(tip):
-        label(242, chart + 368 + i * 42, line, 30)
+        label(80, stub + 99 + i * 42, line, 29)
+    _stamp(image, (stub + bottom) // 2, font(37, 700), report.live)
     out = io.BytesIO()
     image.save(out, "PNG")
     return out.getvalue()

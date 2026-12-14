@@ -28,6 +28,7 @@ from nonebot.adapters.onebot.v11 import (
     MessageSegment,
     PrivateMessageEvent,
 )
+from nonebot.adapters.onebot.v11.exception import ActionFailed, NetworkError
 from PIL import Image
 
 AUTO = os.environ.get("VOLT_TEST_DAILY") == "1"
@@ -55,7 +56,9 @@ from nonebot_plugin_volt_toy import commands, daily, platform, runtime, store
 from nonebot_plugin_volt_toy.config import PluginConfig
 from volt_toy_core import report_card, service
 from volt_toy_core.avatars import AvatarCache
+from volt_toy_core.daily import DailyService
 from volt_toy_core.model import Roll
+from volt_toy_core.storage import JsonStore
 
 SELF, USER, TARGET, GROUP = "30000", "10001", "30004", "617770183"
 GID = f"onebot11:{GROUP}"
@@ -91,9 +94,9 @@ send_control = {"fail_image": False, "fail_all": False}
 
 async def record_message(message):
     if send_control["fail_all"]:
-        raise RuntimeError("send failed")
+        raise ActionFailed(status="failed", retcode=100)
     if send_control["fail_image"] and any(seg.type == "image" for seg in message):
-        raise RuntimeError("image send failed")
+        raise ActionFailed(status="failed", retcode=100)
     sent.append(message)
     return {"message_id": len(sent)}
 
@@ -239,6 +242,37 @@ async def check_daily():
     print("nonebot daily delivery passed")
 
 
+async def check_lost_response(now, render):
+    # 让模拟协议端先接收，再丢弃回执。每组场景有独立的持久化标记。
+    for mode in ("image", "text", "fallback"):
+        accepted = []
+        warnings = []
+        path = Path.cwd() / f"lost-{mode}.json"
+        path.write_bytes(store.ACCOUNT_FILE.read_bytes())
+        db = JsonStore(path)
+        await db.load()
+        scheduler = DailyService(db, runtime.state, runtime.settings)
+
+        async def lose_ack(*, message, mode=mode, accepted=accepted, **kwargs):
+            if mode == "fallback" and any(s.type == "image" for s in message):
+                raise ActionFailed(status="failed", retcode=100)
+            accepted.append([s.type for s in message])
+            raise NetworkError("WebSocket call api send_msg timeout")
+
+        render.return_value = None if mode == "text" else AVATAR
+        with patch.object(bot, "send_msg", lose_ack):
+            for delta in (0, 300):
+                await scheduler.tick(daily.deliver, warnings.append, now=now + delta)
+            fresh = JsonStore(path)
+            await fresh.load()
+            restarted = DailyService(fresh, runtime.state, runtime.settings)
+            await restarted.tick(daily.deliver, warnings.append, now=now + 600)
+        assert accepted == [["image" if mode == "image" else "text"]], (mode, accepted)
+        assert fresh.daily_data(GID)["claimed"] == date.today().isoformat()
+        assert len(warnings) == 1
+    render.return_value = AVATAR
+
+
 async def check_delivery(route, report, render):
     pushes.clear()
     assert not await daily.deliver(GID, route, report)  # 原机器人离线，不能随机改选
@@ -267,11 +301,16 @@ async def check_delivery(route, report, render):
     # 模拟进入次日推送时段；停电不发，恢复后只发一次。
     tomorrow = datetime.combine(date.today() + timedelta(days=1), datetime.min.time())
     now = (tomorrow + timedelta(hours=10)).timestamp()
+    await check_lost_response(now, render)
     pushes.clear()
     await drive("/zapoff", with_at=False, role="owner")
+    paused = await drive("/用电日报 状态", with_at=False)
+    assert "已订阅，因本群停用而暂停" in paused.extract_plain_text()
     await runtime.service.daily.tick(daily.deliver, Mock(), now=now)
     assert not pushes
     await drive("/zapon", with_at=False, role="admin")
+    active = await drive("/用电日报 状态", with_at=False)
+    assert "已开启" in active.extract_plain_text()
     for _ in range(2):
         await runtime.service.daily.tick(daily.deliver, Mock(), now=now)
     assert pushes == [(SELF, "group", int(GROUP))] and not render.call_args.args[0].live

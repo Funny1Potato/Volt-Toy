@@ -158,6 +158,36 @@ async def test_default_off_permissions_and_manual_read(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("default_on", [False, True])
+async def test_subscription_status_during_group_pause(tmp_path, default_on):
+    app = await create(tmp_path, daily_report=default_on)
+    if not default_on:
+        await query(app, "开启", admin=True)
+    app.state.set_group_enabled("g", False)
+    text, _ = await query(app, "状态")
+    assert "已订阅，因本群停用而暂停" in text and "08:00" in text and "已开启" not in text
+    assert "暂停" in (await query(app, "开启", admin=True))[0]
+    app.state.set_group_enabled("g", True)
+    assert "已开启" in (await query(app, "状态"))[0]
+    app.state.set_group_enabled("g", False)
+    await query(app, "关闭", admin=True)
+    assert "已关闭" in (await query(app, "状态"))[0]
+
+
+@pytest.mark.asyncio
+async def test_missing_confirmation_is_not_explicit_rejection(tmp_path):
+    app = await create(tmp_path, daily_report=True)
+    await app.zap(req(stamp(0)))
+    send = AsyncMock(return_value=None)
+    warnings = []
+    for offset in (0, 300, 600):
+        await app.daily.tick(send, warnings.append, now=stamp(1) + offset)
+    send.assert_awaited_once()
+    assert app.store.daily_data("g")["claimed"] == "2026-12-31"
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
 async def test_push_time_concurrency_restarts_and_idle_groups(tmp_path):
     app = await create(tmp_path, daily_report_time="08:30")
     await query(app, "开启", admin=True)

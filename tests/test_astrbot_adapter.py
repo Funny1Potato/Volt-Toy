@@ -232,6 +232,10 @@ async def test_daily_group_permissions_and_formats(adapter, monkeypatch):
     assert plugin.settings.report_retention == 7
     ev.is_admin = lambda: True
     assert "已开启" in (await anext(plugin.zapdaily(ev, "开启")))[1]
+    await anext(plugin.zapoff(ev))
+    assert "已订阅，因本群停用而暂停" in (await anext(plugin.zapdaily(ev, "状态")))[1]
+    await anext(plugin.zapon(ev))
+    assert "已开启" in (await anext(plugin.zapdaily(ev, "状态")))[1]
     await zap(plugin, ev)
     png = Mock(return_value=b"daily-image")
     monkeypatch.setattr(report_card, "render_png", png)
@@ -256,7 +260,7 @@ async def test_daily_group_permissions_and_formats(adapter, monkeypatch):
 @pytest.mark.asyncio
 async def test_daily_startup_routing_and_stop(adapter, monkeypatch):
     loaded, _, download, _ = adapter
-    send = AsyncMock(side_effect=[RuntimeError("image rejected"), True])
+    send = AsyncMock(return_value=True)
     context = SimpleNamespace(send_message=send)
     config = {"volt_daily_report": True, "volt_show_avatar": False}
     first = loaded.VoltToy(context, config)
@@ -275,14 +279,47 @@ async def test_daily_startup_routing_and_stop(adapter, monkeypatch):
     now = datetime.combine(date.today() + timedelta(days=1), datetime.min.time()).timestamp()
     for _ in range(2):
         await plugin.service.daily.tick(plugin._deliver_report, pytest.fail, now=now + 43200)
-    assert send.await_count == 2
-    image, fallback = send.await_args_list
-    assert image.args[0] == fallback.args[0] == ev.unified_msg_origin
-    assert image.args[1].chain == [Image(b"image")]
-    assert "昨日" in fallback.args[1].chain[0].text
+    send.assert_awaited_once()
+    assert send.await_args.args[0] == ev.unified_msg_origin
+    assert send.await_args.args[1].chain == [Image(b"image")]
     download.assert_not_called()
     assert not await plugin._deliver_report("other", {"origin": ev.unified_msg_origin}, None)
-    assert send.await_count == 2
+    send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TimeoutError(), RuntimeError("connection closed")])
+async def test_daily_send_without_receipt_does_not_send_text_or_retry(adapter, monkeypatch, error):
+    loaded, *_ = adapter
+    send = AsyncMock(side_effect=error)
+    plugin = loaded.VoltToy(
+        SimpleNamespace(send_message=send), {"volt_daily_report": True, "volt_show_avatar": False}
+    )
+    await zap(plugin)
+    monkeypatch.setattr(report_card, "render_png", lambda *args: b"image")
+    now = datetime.combine(date.today() + timedelta(days=1), datetime.min.time()).timestamp()
+    warnings = []
+    for seconds in (43200, 43500):
+        await plugin.service.daily.tick(plugin._deliver_report, warnings.append, now=now + seconds)
+    send.assert_awaited_once()
+    assert send.await_args.args[1].chain == [Image(b"image")]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_daily_image_conversion_error_can_still_send_text(adapter, monkeypatch):
+    loaded, *_ = adapter
+    send = AsyncMock(return_value=True)
+    plugin = loaded.VoltToy(
+        SimpleNamespace(send_message=send), {"volt_daily_report": True, "volt_show_avatar": False}
+    )
+    await zap(plugin)
+    monkeypatch.setattr(report_card, "render_png", lambda *args: b"image")
+    monkeypatch.setattr(Image, "fromBytes", Mock(side_effect=ValueError("cannot convert")))
+    now = datetime.combine(date.today() + timedelta(days=1), datetime.min.time()).timestamp()
+    await plugin.service.daily.tick(plugin._deliver_report, pytest.fail, now=now + 43200)
+    send.assert_awaited_once()
+    assert "昨日" in send.await_args.args[1].chain[0].text
 
 
 @pytest.mark.parametrize(

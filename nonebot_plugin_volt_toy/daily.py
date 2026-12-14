@@ -7,11 +7,15 @@ from collections.abc import Awaitable, Callable
 
 from nonebot import get_bots, logger
 from nonebot.adapters import Bot, Event
-from nonebot_plugin_alconna.uniseg import Image, Target, UniMessage, get_target
+from nonebot.exception import ActionFailed, ApiNotAvailable
+from nonebot_plugin_alconna.uniseg import Image, SerializeFailed, Target, UniMessage, get_target
 
 from volt_toy_core.report_card import Report
 
 from . import platform, runtime
+
+# 仅允许本地无法导出、接口不可用或平台明确拒绝。NetworkError 可能只是回执丢失。
+_NOT_SENT = (SerializeFailed, ApiNotAvailable, ActionFailed)
 
 
 def _group_session(bot: Bot, target: Target, gid: str) -> platform.SceneInfo | None:
@@ -63,8 +67,8 @@ async def send_report(bot: Bot, target: Target | Event, text: str, image: bytes 
             # 不能让 uniseg 自动把不支持的图片降级成 “[image]”。
             await UniMessage(Image(raw=image)).send(target=target, bot=bot, fallback=False)
             return
-        except Exception as error:
-            logger.debug(f"volt-toy: 日报图片发送失败，回退文本: {error}")
+        except _NOT_SENT as error:
+            logger.debug(f"volt-toy: 日报图片未发出，回退文本: {error}")
     await UniMessage.text(text).send(target=target, bot=bot)
 
 
@@ -81,8 +85,14 @@ async def deliver(gid: str, route: dict[str, str], report: Report) -> bool:
         text, image = await runtime.service.daily.message(report, avatar_for(bot, session))
         if get_bots().get(bot.self_id) is not bot:  # 取头像、渲染期间可能掉线或重连
             return False
+    except Exception as error:
+        logger.warning(f"volt-toy: 群 {gid} 日报准备失败，尚未发送: {error}")
+        return False
+
+    # 一旦进入发送阶段，不能把未知异常当成“未投递”，由调度器保留当天的占位。
+    try:
         await send_report(bot, target, text, image)
         return True
-    except Exception as error:
-        logger.warning(f"volt-toy: 群 {gid} 日报投递失败: {error}")
+    except _NOT_SENT as error:
+        logger.warning(f"volt-toy: 群 {gid} 日报未发出: {error}")
         return False

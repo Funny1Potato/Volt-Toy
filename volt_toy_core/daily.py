@@ -17,7 +17,8 @@ from .storage import JsonStore, today_str
 
 Route = dict[str, str]
 Avatar = Callable[[str], Awaitable[bytes | None]]
-Delivery = Callable[[str, Route, Report], Awaitable[bool]]
+# True 已投递；仅 False 明确未发出。缺少确认、超时或发送异常均不能自动重发。
+Delivery = Callable[[str, Route, Report], Awaitable[bool | None]]
 Message = tuple[str, bytes | None]
 
 
@@ -36,6 +37,18 @@ class DailyService:
 
     def _enabled(self, data: Data) -> bool:
         return data.get("enabled", self.settings.daily_report)
+
+    def _group_active(self, gid: str) -> bool:
+        return self.state.group_enabled(gid, self.settings.group_default_enabled)
+
+    def _status(self, gid: str, data: Data, route: Route | None) -> str:
+        if not self._enabled(data):
+            return "已关闭"
+        if not self._group_active(gid):
+            return "已订阅，因本群停用而暂停"
+        if not (data.get("route") or route):
+            return "暂无可用投递地址（仅手动查询）"
+        return "已开启"
 
     async def command(
         self,
@@ -59,12 +72,9 @@ class DailyService:
                     data["route"] = route.copy()
                 else:
                     data.pop("route", None)
-            return f"本群用电日报推送已{action}。", None
+            return f"本群用电日报推送{self._status(gid, data, route)}。", None
         if action == "状态":
-            data = self.store.daily_data(gid)
-            status = "已开启" if self._enabled(data) else "已关闭"
-            if self._enabled(data) and not (data.get("route") or route):
-                status = "暂无可用投递地址（仅手动查询）"
+            status = self._status(gid, self.store.daily_data(gid), route)
             clock = self.settings.daily_report_time
             return f"本群用电日报推送{status}，推送时间 {clock}（服务器本地时间）。", None
         if action not in ("今日", "昨日"):
@@ -116,7 +126,7 @@ class DailyService:
             and data.get("route")
             and data.get("claimed") != day
             and day in data.get("archive", {})
-            and self.state.group_enabled(gid, self.settings.group_default_enabled)
+            and self._group_active(gid)
         )
 
     async def _deliver(self, gid: str, day: str, deliver: Delivery, now: float) -> None:
@@ -130,9 +140,17 @@ class DailyService:
             route = data["route"].copy()
             data["claimed"] = day
         # 单个平台卡住时不应永久阻塞其余群；超时后投递状态不明，保留占位。
-        if await asyncio.wait_for(deliver(gid, route, report), timeout=60):
-            self._retry_at.pop(gid, None)
+        self._retry_at.pop(gid, None)
+        try:
+            result = await asyncio.wait_for(deliver(gid, route, report), timeout=60)
+        except Exception as error:
+            raise RuntimeError(
+                f"{day} 日报投递结果不明，保留去重标记，不再自动重发：{error!r}"
+            ) from error
+        if result is True:
             return
+        if result is not False:
+            raise RuntimeError(f"{day} 日报缺少投递确认，保留去重标记，不再自动重发")
         # 只有适配层明确返回未投递才重试。异常中断、结果不明时保留占位。
         self._retry_at[gid] = now + 300
         async with self.store.edit(gid) as (_, data):

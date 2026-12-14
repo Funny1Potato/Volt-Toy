@@ -248,7 +248,7 @@ class VoltToy(Star):
             return None
         return {"origin": self._gid(event), "platform": platform}
 
-    async def _deliver_report(self, gid: str, route: dict[str, str], report: Report) -> bool:
+    async def _deliver_report(self, gid: str, route: dict[str, str], report: Report) -> bool | None:
         origin = gid.split(":", 2)
         if (
             route.get("origin") != gid
@@ -258,18 +258,22 @@ class VoltToy(Star):
             or not origin[2]
         ):
             return False
-        platform = route["platform"]
-        text, image = await self.service.daily.message(
-            report, lambda uid: self._raw_avatar(platform, uid)
-        )
+        try:
+            platform = route["platform"]
+            text, image = await self.service.daily.message(
+                report, lambda uid: self._raw_avatar(platform, uid)
+            )
+            chain = MessageChain(chain=[Plain(text)])
+        except Exception as error:
+            logger.warning(f"volt-toy: 群 {gid} 日报准备失败，尚未发送: {error}")
+            return False
+        # 仅本地组装失败可安全降级。平台可能已收下图片，发送异常不能再补发文字。
         if image:
             try:
-                return await self.context.send_message(
-                    gid, MessageChain(chain=[Image.fromBytes(image)])
-                )
+                chain = MessageChain(chain=[Image.fromBytes(image)])
             except Exception as error:
-                logger.debug(f"volt-toy: 日报图片投递失败，回退文字: {error}")
-        return await self.context.send_message(gid, MessageChain(chain=[Plain(text)]))
+                logger.debug(f"volt-toy: 构造日报图片失败，回退文字: {error}")
+        return await self.context.send_message(gid, chain)
 
     async def _report_result(self, event: AstrMessageEvent, action: str):
         await self._ensure()

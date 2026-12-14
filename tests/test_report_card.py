@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import io
+import random
 from dataclasses import replace
 
 import pytest
-from PIL import Image, ImageFont
+from PIL import Image, ImageChops, ImageFont
 
-from volt_toy_core import report_card
+from volt_toy_core import report_art, report_card
 from volt_toy_core.report_card import Award, Report, render_png, render_text
 
 REPORT = Report(
@@ -111,6 +112,49 @@ def test_wrap_still_limits_long_names_and_preserves_short_text() -> None:
     assert report_card._wrap("甲" * 20, _FixedWidth(), 5, 2) == ["甲" * 5, "甲" * 4 + "…"]
 
 
+def test_three_line_news_respects_closing_punctuation_on_each_line() -> None:
+    text = "土豆按开关，阿白没事。跳闸。"
+    lines = report_card._wrap(text, _FixedWidth(), 5, 3)
+    assert len(lines) == 3 and "".join(lines) == text
+    assert all(line[0] not in "，。" for line in lines)
+
+
+def test_paper_is_reproducible_and_does_not_affect_game_rng() -> None:
+    state = random.getstate()
+    original = report_art.paper(480)
+    copy = report_art.paper(480)
+    copy.paste("red", (0, 0, 90, 100))
+    report_art.meter(copy, 100, "4.83")
+    report_art.trace(copy, 220, REPORT.slots)
+    assert random.getstate() == state
+    assert original.tobytes() == report_art.paper(480).tobytes()
+    assert copy.tobytes() != original.tobytes()
+
+
+@pytest.mark.parametrize(
+    ("reading", "digits"),
+    [("0.01", "000001"), ("39.86", "003986"), ("12345.67", "1234567")],
+)
+def test_meter_preserves_integer_and_fractional_digits(reading: str, digits: str) -> None:
+    labels = report_art.meter(report_art.paper(300), 0, reading)
+    assert "".join(text for _, text, _, _ in labels) == digits
+    assert [color for _, _, color, _ in labels] == [report_art.PAPER] * (len(digits) - 2) + [
+        report_art.INK,
+        report_art.INK,
+    ]
+
+
+def test_trace_handles_tied_peaks_and_zero_activity() -> None:
+    page = report_art.paper(300)
+    points = report_art.trace(page, 0, (0, 2, 4, 2, 4, 0))
+    levels = [y for _, y in points]
+    assert levels[0] == levels[5] and levels[1] == levels[3] and levels[2] == levels[4]
+    assert levels[0] > levels[1] > levels[2]
+    assert page.getpixel(points[2]) == page.getpixel(points[4]) != page.getpixel(points[1])
+    flat = report_art.trace(page, 0, (0,) * 6)
+    assert {y for _, y in flat} == {levels[0]}
+
+
 def _avatar() -> bytes:
     buf = io.BytesIO()
     Image.new("RGBA", (200, 100), "red").save(buf, "PNG")
@@ -143,8 +187,34 @@ def test_png_preserves_other_avatars_and_limits_awards() -> None:
     assert raw == render_png(replace(report, awards=report.awards[:5]), {"u2": _avatar()})
     with Image.open(io.BytesIO(raw)) as image:
         assert image.format == "PNG" and image.mode == "RGB" and image.height > image.width
-        assert image.getpixel((330, 703)) == (255, 0, 0)
-        assert image.getpixel((330, 615)) != (255, 0, 0)
+        # 不写死版面坐标。和全占位图比较，仅第二、四行的同一个人出现红色头像。
+        with Image.open(io.BytesIO(render_png(report, {}))) as empty:
+            diff = ImageChops.difference(image, empty)
+            left, top, right, bottom = diff.getbbox()
+            x = (left + right) // 2
+            radius = (right - left) // 2
+            assert image.getpixel((x, top + radius)) == (255, 0, 0)
+            assert image.getpixel((x, bottom - radius)) == (255, 0, 0)
+            assert diff.getpixel((x, (top + bottom) // 2)) == (0, 0, 0)
+
+
+@pytest.mark.usefixtures("local_font")
+def test_png_reuses_art_but_not_edition_or_group_data() -> None:
+    original = render_png(REPORT, {})
+    with Image.open(io.BytesIO(original)) as a:
+
+        def diff(**changes):
+            with Image.open(io.BytesIO(render_png(replace(REPORT, **changes), {}))) as b:
+                return ImageChops.difference(a, b).getbbox()
+
+        # 单独变更各项，避免日期、章印或头像的变化掩盖曲线没有更新的问题。
+        assert diff(day="2026-12-12")[3] < 180
+        assert diff(live=True)[3] > a.height - 150
+        meter_change = diff(kwh=9.515)
+        curve_change = diff(slots=(7, 7, 7, 0, 0, 0))
+        assert 180 < meter_change[1] < meter_change[3] < curve_change[1]
+        assert curve_change[3] < a.height - 350
+    assert original == render_png(REPORT, {})
 
 
 @pytest.mark.usefixtures("local_font")
